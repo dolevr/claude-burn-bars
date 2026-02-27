@@ -5,7 +5,9 @@
 # burn rate per work day, and projects whether you'll exceed the limit
 # before the rolling window resets.
 #
-# Requires: jq, curl, bc, and macOS Keychain with Claude Code credentials.
+# Requires: jq, curl, bc.
+# macOS: credentials are read from the system Keychain.
+# Linux: credentials are read from ~/.claude/.credentials.json.
 #
 # Usage:
 #   claude-usage-7d.sh [OPTIONS]
@@ -24,6 +26,8 @@
 
 set -euo pipefail
 
+OS=$(uname -s)
+
 # --- Defaults ---
 BAR_MODE=false
 WEEKEND_DAYS=""
@@ -40,7 +44,9 @@ Fetches 7-day usage from the Anthropic API, calculates the average
 burn rate per work day, and projects whether you'll exceed the limit
 before the rolling window resets.
 
-Requires: jq, curl, bc, and macOS Keychain with Claude Code credentials.
+Requires: jq, curl, bc.
+macOS: credentials are read from the system Keychain.
+Linux: credentials are read from ~/.claude/.credentials.json.
 
 Usage:
   claude-usage-7d.sh [OPTIONS]
@@ -95,13 +101,17 @@ CACHE_FILE="$CACHE_DIR/7d-response.json"
 
 fetch_from_api() {
   local token
-  token=$(
-    security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null \
-      | jq -r '.claudeAiOauth.accessToken'
-  )
+  if [ "$OS" = "Darwin" ]; then
+    token=$(
+      security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null \
+        | jq -r '.claudeAiOauth.accessToken'
+    )
+  else
+    token=$(jq -r '.claudeAiOauth.accessToken' "$HOME/.claude/.credentials.json" 2>/dev/null)
+  fi
 
   if [ -z "$token" ] || [ "$token" = "null" ]; then
-    echo "Error: could not retrieve Claude Code access token from Keychain" >&2
+    echo "Error: could not retrieve Claude Code access token" >&2
     exit 1
   fi
 
@@ -117,7 +127,13 @@ fetch_from_api() {
 
 cache_is_stale() {
   [ ! -f "$CACHE_FILE" ] && return 0
-  local age=$(( $(date +%s) - $(stat -f %m "$CACHE_FILE" 2>/dev/null || echo 0) ))
+  local mtime
+  if [ "$OS" = "Darwin" ]; then
+    mtime=$(stat -f %m "$CACHE_FILE" 2>/dev/null || echo 0)
+  else
+    mtime=$(stat -c %Y "$CACHE_FILE" 2>/dev/null || echo 0)
+  fi
+  local age=$(( $(date +%s) - mtime ))
   [ "$age" -gt "$CACHE_TTL" ]
 }
 
@@ -144,12 +160,36 @@ if [ -z "$utilization" ] || [ "$utilization" = "null" ]; then
   exit 1
 fi
 
-# --- Date helpers (BSD date on macOS) ---
+# --- Date helpers ---
+
+date_dow() {
+  if [ "$OS" = "Darwin" ]; then
+    date -j -f "%Y-%m-%d" "$1" "+%u"
+  else
+    date -d "$1" "+%u"
+  fi
+}
+
+date_add_day() {
+  if [ "$OS" = "Darwin" ]; then
+    date -j -v+1d -f "%Y-%m-%d" "$1" "+%Y-%m-%d"
+  else
+    date -d "$1 + 1 day" "+%Y-%m-%d"
+  fi
+}
+
+date_sub_days() {
+  if [ "$OS" = "Darwin" ]; then
+    date -j -v-"$2"d -f "%Y-%m-%d" "$1" "+%Y-%m-%d"
+  else
+    date -d "$1 - $2 days" "+%Y-%m-%d"
+  fi
+}
 
 is_weekend() {
   [ -z "$WEEKEND_DAYS" ] && return 1
   local dow
-  dow=$(date -j -f "%Y-%m-%d" "$1" "+%u")
+  dow=$(date_dow "$1")
   for wd in $WEEKEND_DAYS; do
     [ "$dow" = "$wd" ] && return 0
   done
@@ -161,7 +201,7 @@ count_work_days() {
   local cur="$1" end="$2" count=0
   while [ "$cur" != "$end" ]; do
     is_weekend "$cur" || count=$((count + 1))
-    cur=$(date -j -v+1d -f "%Y-%m-%d" "$cur" "+%Y-%m-%d")
+    cur=$(date_add_day "$cur")
   done
   echo "$count"
 }
@@ -170,7 +210,7 @@ count_work_days() {
 
 # resets_at is an ISO timestamp like "2026-02-26T…"; extract the date part.
 reset_date=${resets_at%%T*}
-window_start=$(date -j -v-7d -f "%Y-%m-%d" "$reset_date" "+%Y-%m-%d")
+window_start=$(date_sub_days "$reset_date" 7)
 today=$(date "+%Y-%m-%d")
 
 # --- Count work days ---
