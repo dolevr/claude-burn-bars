@@ -1,14 +1,22 @@
 #!/bin/bash
-# Claude Code context-window status bar.
+# Claude Code 5-hour session status.
 # Reads the Claude Code status line JSON from STDIN and renders
-# a compact 5-slot bar for the context window (5h) usage,
-# plus the remaining time in the 5-hour session window.
+# the tokens consumed this session and the remaining time in the
+# 5-hour session window.
 
 set -euo pipefail
 
 input=$(cat)
 
-PCT=$(echo "$input" | jq -r '.context_window.used_percentage // 0' | cut -d. -f1)
+# Tokens consumed this session (input + output, cumulative).
+TOKENS=$(echo "$input" | jq -r '
+  ((.context_window.total_input_tokens // 0) +
+   (.context_window.total_output_tokens // 0))
+')
+TOK_STR=$(echo "$TOKENS" | awk '{
+  if ($1 >= 1000) printf "%.1fk", $1/1000
+  else            printf "%d",    $1
+}')
 
 # Remaining time in the 5-hour session window.
 # We track start time by session_id so the clock resets with each new session
@@ -37,25 +45,4 @@ else
   REST="${REMAINING_M}m"
 fi
 
-# Build a 5-slot progress bar: each slot = 20%.
-filled=$(( (PCT + 10) / 20 ))
-[ "$filled" -gt 5 ] && filled=5
-bar=""
-for i in 1 2 3 4 5; do
-  if [ "$i" -le "$filled" ]; then
-    bar="${bar}▓"
-  else
-    bar="${bar}░"
-  fi
-done
-
-# Icon: green <50%, yellow 50-90%, red 90%+
-if [ "$PCT" -ge 90 ]; then
-  icon="🔴"
-elif [ "$PCT" -ge 50 ]; then
-  icon="🟡"
-else
-  icon="🟢"
-fi
-
-printf "5h %s %s %s\n" "$bar" "$icon" "$REST"
+printf "5h %s %s\n" "$TOK_STR" "$REST"
