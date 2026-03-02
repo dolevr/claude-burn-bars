@@ -5,13 +5,14 @@
 # burn rate per work day, and projects whether you'll exceed the limit
 # before the rolling window resets.
 #
-# Requires: jq, curl, bc, and macOS Keychain with Claude Code credentials.
+# Requires: jq, curl, bc.
+# Credentials: macOS Keychain or ~/.claude/.credentials.json (Linux).
 #
 # Usage:
 #   claude-usage-7d.sh [OPTIONS]
 #
 # Options:
-#   -b, --bar                  Compact status-bar output: "7d ▓░░░░ 🟢"
+#   -b, --bar                  Compact status-bar output: "7d ▓░░░░ 🟢 #3/7"
 #   -w, --weekend-days DAYS    Comma-separated weekend day numbers to skip
 #                              (1=Mon … 7=Sun). Default: none (all days count).
 #                              Example: -w 5,6 for Israel (Fri+Sat)
@@ -40,13 +41,13 @@ Fetches 7-day usage from the Anthropic API, calculates the average
 burn rate per work day, and projects whether you'll exceed the limit
 before the rolling window resets.
 
-Requires: jq, curl, bc, and macOS Keychain with Claude Code credentials.
+Requires: jq, curl, bc.
 
 Usage:
   claude-usage-7d.sh [OPTIONS]
 
 Options:
-  -b, --bar                  Compact status-bar output: "7d ▓░░░░ 🟢"
+  -b, --bar                  Compact status-bar output: "7d ▓░░░░ 🟢 #3/7"
   -w, --weekend-days DAYS    Comma-separated weekend day numbers to skip
                              (1=Mon … 7=Sun). Default: none (all days count).
                              Example: -w 5,6 for Israel (Fri+Sat)
@@ -87,6 +88,19 @@ done
 # Normalize comma-separated weekend days → space-separated.
 WEEKEND_DAYS="${WEEKEND_DAYS//,/ }"
 
+# --- Platform helpers (macOS/BSD and Linux/GNU) ---
+
+# Parse YYYY-MM-DD → epoch seconds
+_date_epoch()   { date -j -f "%Y-%m-%d" "$1" "+%s"        2>/dev/null || date -d "$1"          "+%s"; }
+# Parse YYYY-MM-DD → ISO weekday (1=Mon … 7=Sun)
+_date_dow()     { date -j -f "%Y-%m-%d" "$1" "+%u"        2>/dev/null || date -d "$1"          "+%u"; }
+# Advance YYYY-MM-DD by one day
+_date_plus_1d() { date -j -v+1d -f "%Y-%m-%d" "$1" "+%Y-%m-%d" 2>/dev/null || date -d "$1 +1 day" "+%Y-%m-%d"; }
+# Subtract 7 days from a YYYY-MM-DD
+_date_minus_7d(){ date -j -v-7d -f "%Y-%m-%d" "$1" "+%Y-%m-%d" 2>/dev/null || date -d "$1 -7 days" "+%Y-%m-%d"; }
+# File modification time as epoch seconds
+_file_mtime()   { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
+
 # --- Caching ---
 # When TTL is set to empty string, caching is disabled.
 # Otherwise the API response is cached to avoid redundant requests.
@@ -95,13 +109,17 @@ CACHE_FILE="$CACHE_DIR/7d-response.json"
 
 fetch_from_api() {
   local token
-  token=$(
-    security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null \
-      | jq -r '.claudeAiOauth.accessToken'
-  )
+  # macOS Keychain
+  token=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null \
+    | jq -r '.claudeAiOauth.accessToken' 2>/dev/null || true)
+  # Linux: ~/.claude/.credentials.json
+  if [ -z "$token" ] || [ "$token" = "null" ]; then
+    local creds="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json"
+    token=$(jq -r '.claudeAiOauth.accessToken' "$creds" 2>/dev/null || true)
+  fi
 
   if [ -z "$token" ] || [ "$token" = "null" ]; then
-    echo "Error: could not retrieve Claude Code access token from Keychain" >&2
+    echo "Error: could not retrieve Claude Code access token" >&2
     exit 1
   fi
 
@@ -117,7 +135,7 @@ fetch_from_api() {
 
 cache_is_stale() {
   [ ! -f "$CACHE_FILE" ] && return 0
-  local age=$(( $(date +%s) - $(stat -f %m "$CACHE_FILE" 2>/dev/null || echo 0) ))
+  local age=$(( $(date +%s) - $(_file_mtime "$CACHE_FILE" 2>/dev/null || echo 0) ))
   [ "$age" -gt "$CACHE_TTL" ]
 }
 
@@ -144,12 +162,12 @@ if [ -z "$utilization" ] || [ "$utilization" = "null" ]; then
   exit 1
 fi
 
-# --- Date helpers (BSD date on macOS) ---
+# --- Date helpers ---
 
 is_weekend() {
   [ -z "$WEEKEND_DAYS" ] && return 1
   local dow
-  dow=$(date -j -f "%Y-%m-%d" "$1" "+%u")
+  dow=$(_date_dow "$1")
   for wd in $WEEKEND_DAYS; do
     [ "$dow" = "$wd" ] && return 0
   done
@@ -161,7 +179,7 @@ count_work_days() {
   local cur="$1" end="$2" count=0
   while [ "$cur" != "$end" ]; do
     is_weekend "$cur" || count=$((count + 1))
-    cur=$(date -j -v+1d -f "%Y-%m-%d" "$cur" "+%Y-%m-%d")
+    cur=$(_date_plus_1d "$cur")
   done
   echo "$count"
 }
@@ -170,7 +188,7 @@ count_work_days() {
 
 # resets_at is an ISO timestamp like "2026-02-26T…"; extract the date part.
 reset_date=${resets_at%%T*}
-window_start=$(date -j -v-7d -f "%Y-%m-%d" "$reset_date" "+%Y-%m-%d")
+window_start=$(_date_minus_7d "$reset_date")
 today=$(date "+%Y-%m-%d")
 
 # --- Count work days ---
@@ -204,26 +222,38 @@ fi
 # --- Output ---
 
 if [ "$BAR_MODE" = true ]; then
-  # Build a 5-slot progress bar: each slot = 20%.
-  # ▓ = filled, ░ = empty
-  filled=$(echo "($utilization + 10) / 20" | bc)  # round to nearest slot
-  [ "$filled" -gt 5 ] && filled=5
+  # Calendar days elapsed in the 7-day window
+  window_start_epoch=$(_date_epoch "$window_start")
+  today_epoch=$(_date_epoch "$today")
+  elapsed_calendar_days=$(( (today_epoch - window_start_epoch) / 86400 ))
+  day=$(( elapsed_calendar_days + 1 ))
+  [ "$day" -lt 1 ] && day=1
+  [ "$day" -gt 7 ] && day=7
+
+  # 7-slot progress bar based on utilization
+  filled=$(echo "($utilization * 7 + 50) / 100" | bc)
+  [ "$filled" -gt 7 ] && filled=7
   bar=""
-  for i in 1 2 3 4 5; do
-    if [ "$i" -le "$filled" ]; then
-      bar="${bar}▓"
-    else
-      bar="${bar}░"
-    fi
+  for i in $(seq 1 7); do
+    if [ "$i" -le "$filled" ]; then bar="${bar}▓"; else bar="${bar}░"; fi
   done
 
-  if [ "$is_over" = true ]; then
-    icon="🔴"
+  # Pace icon: is utilization within an acceptable day-buffer fraction?
+  # Green:  utilization% < (day - 0.5)  / 7 * 100  (half-day ahead of pace)
+  # Yellow: utilization% < (day - 0.05) / 7 * 100  (nearly at pace)
+  # Red:    utilization% >= (day - 0.05) / 7 * 100
+  # Subtracting avoids thresholds exceeding 100% at day 7.
+  green_thresh=$(echo "scale=4; ($day - 0.5) * 100 / 7" | bc)
+  yellow_thresh=$(echo "scale=4; ($day - 0.05) * 100 / 7" | bc)
+  if [ "$(echo "$utilization < $green_thresh" | bc)" -eq 1 ]; then
+    icon_pace="🟢"
+  elif [ "$(echo "$utilization < $yellow_thresh" | bc)" -eq 1 ]; then
+    icon_pace="🟡"
   else
-    icon="🟢"
+    icon_pace="🔴"
   fi
 
-  printf "7d %s %s\n" "$bar" "$icon"
+  printf "%d/7d %s %s\n" "$day" "$bar" "$icon_pace"
 else
   printf "7-day utilization:   %s%%\n" "$utilization"
   printf "Window:              %s → %s\n" "$window_start" "$reset_date"
